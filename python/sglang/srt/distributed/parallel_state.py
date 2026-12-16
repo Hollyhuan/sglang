@@ -1230,7 +1230,13 @@ class GroupCoordinator:
         ):
             torch_symm_mem_comm.all_reduce(input_, out=input_)
         else:
-            torch.distributed.all_reduce(input_, group=self.device_group)
+            if _is_npu and envs.SGLANG_NPU_TRACE_HCCL.get():
+                from sglang.srt.hardware_backend.npu.hccl_trace import trace_hccl
+
+                with trace_hccl("all_reduce", self, input_):
+                    torch.distributed.all_reduce(input_, group=self.device_group)
+            else:
+                torch.distributed.all_reduce(input_, group=self.device_group)
             if input_.is_xpu:
                 record_arc_allreduce(self.device_group, input_)
 

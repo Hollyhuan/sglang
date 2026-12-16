@@ -13,6 +13,7 @@ import inspect
 import json
 import logging
 import math
+from contextlib import nullcontext
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -138,23 +139,34 @@ def forward_fuseep(
             )
         if not getattr(layer, "_mega_moe_weights_processed", False):
             raise RuntimeError("FuseEP mode 3 expert weights have not been prepared")
-        buffer = _get_fuseep_buffer(layer, use_mc2=True)
-        hidden_states, _ = buffer.fused_deep_moe(
-            x=hidden_states,
-            topk_idx=topk_output.topk_ids.to(torch.int32),
-            topk_weights=topk_output.topk_weights.to(torch.float32),
-            gmm1_permuted_weight=layer.w13_weight,
-            gmm1_permuted_weight_scale=getattr(layer, "w13_weight_scale", None),
-            gmm2_weight=layer.w2_weight,
-            gmm2_weight_scale=getattr(layer, "w2_weight_scale", None),
-            num_max_dispatch_tokens_per_rank=capacity,
-            num_experts=layer.num_experts,
-            fuse_mode=3,
-            quant_mode=layer._mega_moe_quant_mode,
-            **layer._mega_moe_activation_params,
-            l1_bias=getattr(layer, "w13_scale_bias", None),
-            l2_bias=getattr(layer, "w2_scale_bias", None),
-        )
+        trace = nullcontext()
+        if (
+            envs.SGLANG_NPU_TRACE_HCCL.get()
+            and getattr(layer, "_mega_moe_platform", "a3") == "a5"
+        ):
+            from sglang.srt.distributed.parallel_state import get_moe_mc2_group
+            from sglang.srt.hardware_backend.npu.hccl_trace import trace_hccl
+
+            group = get_moe_mc2_group() or get_parallel().moe_ep_group
+            trace = trace_hccl("mega_moe", group, hidden_states, layer.layer_id)
+        with trace:
+            buffer = _get_fuseep_buffer(layer, use_mc2=True)
+            hidden_states, _ = buffer.fused_deep_moe(
+                x=hidden_states,
+                topk_idx=topk_output.topk_ids.to(torch.int32),
+                topk_weights=topk_output.topk_weights.to(torch.float32),
+                gmm1_permuted_weight=layer.w13_weight,
+                gmm1_permuted_weight_scale=getattr(layer, "w13_weight_scale", None),
+                gmm2_weight=layer.w2_weight,
+                gmm2_weight_scale=getattr(layer, "w2_weight_scale", None),
+                num_max_dispatch_tokens_per_rank=capacity,
+                num_experts=layer.num_experts,
+                fuse_mode=3,
+                quant_mode=layer._mega_moe_quant_mode,
+                **layer._mega_moe_activation_params,
+                l1_bias=getattr(layer, "w13_scale_bias", None),
+                l2_bias=getattr(layer, "w2_scale_bias", None),
+            )
         return hidden_states
 
     buf = _get_fuseep_buffer(layer)
