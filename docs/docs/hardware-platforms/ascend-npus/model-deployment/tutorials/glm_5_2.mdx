@@ -227,8 +227,9 @@ as large as the maximum local batch. A3's 4096-token limit does not apply to A5;
 installed CANN geometry/capacity constraints still apply.
 
 For the first A5 run, use a local GLM-5.2 ModelSlim W4A4 MXFP4 checkpoint,
-BF16 KV and eager execution on eight NPUs. Run from the SGLang source checkout
-in the environment with the matching torch_npu, DeepEP and CANN installations.
+BF16 KV and eager execution on eight NPUs. Keep `--disable-overlap-schedule`
+set when validating Attention-TP ReduceScatter with DCP8. Run from the SGLang
+source checkout with matching torch_npu, DeepEP and CANN installations.
 
 ```bash
 export MODEL_PATH=/path/to/glm-5.2-modelslim-w4a4-mxfp4
@@ -237,13 +238,17 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=8192
 python3 -m sglang.launch_server \
   --model-path "$MODEL_PATH" --trust-remote-code \
-  --device npu --dtype bfloat16 --quantization modelslim \
+  --device npu --attention-backend ascend --dtype bfloat16 \
+  --quantization modelslim --random-seed 4 \
   --tp-size 8 --ep-size 8 --dcp-size 8 \
   --moe-a2a-backend ascend_fuseep --fuseep-mode 3 \
   --disable-shared-experts-fusion \
-  --kv-cache-dtype bf16 --context-length 1048576 --max-total-tokens 131072 \
-  --chunked-prefill-size 8192 --prefill-max-requests 1 --max-running-requests 1 \
-  --disable-overlap-schedule --disable-prefill-cuda-graph --disable-decode-cuda-graph
+  --kv-cache-dtype bf16 --page-size 128 \
+  --context-length 1048576 --max-total-tokens 131072 \
+  --chunked-prefill-size 8192 --max-prefill-tokens 8192 \
+  --prefill-max-requests 1 --max-running-requests 1 \
+  --disable-overlap-schedule --disable-prefill-cuda-graph --disable-decode-cuda-graph \
+  --mem-fraction-static 0.80 --watchdog-timeout 7200 --port 30115 --enable-metrics
 ```
 
 At DCP8, 131,072 KV slots per rank give 1,048,576 logical slots before
@@ -251,6 +256,11 @@ allocator rounding and runtime overhead. Start with short requests, then
 increase prefill length. Before enabling graphs, validate eager correctness
 against the unfused A5 path and compare DCP1 and DCP8 at a context length that
 fits both. Record numerical accuracy, TTFT, TPOT, throughput and peak HBM.
+
+If Attention-TP ReduceScatter still times out with overlap scheduling disabled,
+repeat the DCP8 run with `TORCH_HCCL_BLOCKING_WAIT=1` to disable DCP side-stream
+prefetch for diagnosis. Clear it before benchmarking. To isolate DCP, compare
+DCP1 and DCP8 with the same shorter context and request.
 
 ## Installation
 
