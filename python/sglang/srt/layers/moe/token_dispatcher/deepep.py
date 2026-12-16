@@ -225,12 +225,14 @@ class DeepEPBuffer:
     """Managing facade for the process-wide DeepEP comm buffer; the state
     itself lives on ``ctx.resources`` (one entry per process)."""
 
+    _state_key = "deepep_ep_state"
+
     @classmethod
     def _state(cls):
         from types import SimpleNamespace
 
         buffers = get_resources().buffers
-        state = buffers.get("deepep_ep_state")
+        state = buffers.get(cls._state_key)
         if state is None:
             state = SimpleNamespace(
                 buffer=None,
@@ -239,7 +241,7 @@ class DeepEPBuffer:
                 num_max_dispatch_tokens_per_rank=None,
                 num_experts=None,
             )
-            buffers["deepep_ep_state"] = state
+            buffers[cls._state_key] = state
         return state
 
     @classmethod

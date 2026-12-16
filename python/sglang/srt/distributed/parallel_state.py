@@ -2518,6 +2518,7 @@ def get_dcp_group() -> GroupCoordinator:
 
 _MOE_DP: Optional[GroupCoordinator] = None
 _MOE_EP: Optional[GroupCoordinator] = None
+_MOE_MC2: Optional[GroupCoordinator] = None
 _MOE_TP: Optional[GroupCoordinator] = None
 
 
@@ -2527,6 +2528,10 @@ def get_moe_dp_group() -> GroupCoordinator:
 
 def get_moe_ep_group() -> GroupCoordinator:
     return get_parallel().moe_ep_group
+
+
+def get_moe_mc2_group() -> Optional[GroupCoordinator]:
+    return _MOE_MC2
 
 
 def get_moe_tp_group() -> GroupCoordinator:
@@ -3217,7 +3222,7 @@ def initialize_model_parallel(
             max_world_size=max_world_size,
         )
 
-    global _MOE_EP
+    global _MOE_EP, _MOE_MC2
     assert _MOE_EP is None, "expert model parallel group is already initialized"
     # NPU requires a standalone group for MOE expert parallelism
     if moe_ep_size == tensor_model_parallel_size and not _is_npu:
@@ -3246,6 +3251,31 @@ def initialize_model_parallel(
             rank_offset=rank_offset,
             max_world_size=max_world_size,
         )
+
+    if (
+        _is_npu
+        and moe_ep_size > 1
+        and envs.SGLANG_NPU_A5_MEGAMOE_DEDICATED_GROUP.get()
+        and get_exec().moe.moe_a2a_backend == "ascend_fuseep"
+        and get_exec().moe.fuseep_mode == 3
+    ):
+        from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+        if is_ascend_950():
+            # MC2 symmetric memory owns a separate communicator with EP rank order.
+            _MOE_MC2 = init_model_parallel_group(
+                group_ranks,
+                get_world_group().local_rank,
+                backend,
+                use_pynccl=False,
+                use_custom_allreduce=False,
+                group_name="moe_mc2",
+                recovered_rank=recovered_rank,
+                rank_offset=rank_offset,
+                max_world_size=max_world_size,
+            )
+            if _MOE_MC2.rank_in_group == 0:
+                logger.info("A5 MegaMoE dedicated HCCL group ranks=%s", _MOE_MC2.ranks)
 
     global _MOE_TP
     assert _MOE_TP is None, "expert model parallel group is already initialized"
@@ -3604,6 +3634,12 @@ def destroy_model_parallel():
     from sglang.srt.platforms import current_platform
     from sglang.srt.runtime_context import get_resources
 
+    global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP, _DCP_PG_PRIORITY, _MOE_MC2
+    if _MOE_MC2 is not None:
+        from sglang.srt.hardware_backend.npu.moe.fuseep import release_mc2_buffer
+
+        release_mc2_buffer()
+
     # Release platform buffers tied to the process groups before they die.
     current_platform.on_destroy_model_parallel()
     vocab_gather_for.cache_clear()
@@ -3616,13 +3652,13 @@ def destroy_model_parallel():
         set_global_dwdp_manager(None)
 
     global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
-    global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP, _DCP_PG_PRIORITY
     _DCP_PG_PRIORITY = False
     _destroy_groups_once(
         _SHARED_EXPERTS_TP,
         _TP,
         _PP,
         _DCP,
+        _MOE_MC2,
         _MOE_EP,
         _MOE_TP,
         _MOE_DP,
@@ -3631,7 +3667,7 @@ def destroy_model_parallel():
         _LM_HEAD_VP,
     )
     _SHARED_EXPERTS_TP = _TP = _PP = _DCP = _LM_HEAD_VP = None
-    _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
+    _MOE_MC2 = _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
 
 
 def _destroy_groups_once(*groups: Optional[GroupCoordinator]) -> None:

@@ -37,10 +37,30 @@ logger = logging.getLogger(__name__)
 _PARAMS_BYTES = 2  # bf16 — Ascend's Dispatch & Combine does not support fp16
 
 
-def _get_fuseep_buffer(layer: FusedMoE):
-    DeepEPBuffer.set_dispatch_mode_as_low_latency()
-    return DeepEPBuffer.get_deepep_buffer(
-        get_parallel().moe_ep_group.device_group,
+class _MC2Buffer(DeepEPBuffer):
+    _state_key = "deepep_mc2_state"
+
+    @classmethod
+    def release(cls):
+        from sglang.srt.runtime_context import get_resources
+
+        # Dropping the owner releases DeepEP's strategy and its symmetric buffers.
+        get_resources().buffers.pop(cls._state_key, None)
+
+
+def release_mc2_buffer():
+    _MC2Buffer.release()
+
+
+def _get_fuseep_buffer(layer: FusedMoE, *, use_mc2: bool = False):
+    from sglang.srt.distributed.parallel_state import get_moe_mc2_group
+
+    mc2_group = get_moe_mc2_group() if use_mc2 else None
+    buffer_cls = _MC2Buffer if mc2_group is not None else DeepEPBuffer
+    group = mc2_group if mc2_group is not None else get_parallel().moe_ep_group
+    buffer_cls.set_dispatch_mode_as_low_latency()
+    return buffer_cls.get_deepep_buffer(
+        group.device_group,
         layer.hidden_size,
         _PARAMS_BYTES,
         DeepEPMode.LOW_LATENCY,
@@ -118,7 +138,7 @@ def forward_fuseep(
             )
         if not getattr(layer, "_mega_moe_weights_processed", False):
             raise RuntimeError("FuseEP mode 3 expert weights have not been prepared")
-        buffer = _get_fuseep_buffer(layer)
+        buffer = _get_fuseep_buffer(layer, use_mc2=True)
         hidden_states, _ = buffer.fused_deep_moe(
             x=hidden_states,
             topk_idx=topk_output.topk_ids.to(torch.int32),

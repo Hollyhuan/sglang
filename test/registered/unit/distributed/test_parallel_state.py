@@ -781,16 +781,34 @@ def hccl_options_factory(monkeypatch):
 
 
 @pytest.mark.parametrize("dcp_enabled", [False, True])
-@pytest.mark.parametrize("cp_size", [1, 2])
+@pytest.mark.parametrize(("cp_size", "mc2"), [(1, False), (2, False), (1, True)])
 def test_npu_attention_tp_groups_use_priority_with_dcp(
-    monkeypatch, hccl_options_factory, cp_size, dcp_enabled
+    monkeypatch, hccl_options_factory, cp_size, dcp_enabled, mc2
 ):
     from sglang.srt.runtime_context import reset_context
+
+    if mc2:
+        from sglang.srt.hardware_backend.npu import utils as npu_utils
+
+        monkeypatch.setenv("SGLANG_NPU_A5_MEGAMOE_DEDICATED_GROUP", "1")
+        monkeypatch.setattr(npu_utils, "is_ascend_950", lambda: True)
+        monkeypatch.setattr(
+            parallel_state,
+            "get_exec",
+            lambda: SimpleNamespace(
+                moe=SimpleNamespace(
+                    moe_a2a_backend="ascend_fuseep",
+                    fuseep_mode=3,
+                    elastic_ep_backend=None,
+                )
+            ),
+        )
 
     def coordinator(*, group_ranks, group_name, **kwargs):
         return Mock(
             world_size=len(group_ranks[0]),
             rank_in_group=0,
+            ranks=group_ranks[0],
             pg_options=parallel_state.get_torch_distributed_pg_options(group_name),
         )
 
@@ -801,6 +819,7 @@ def test_npu_attention_tp_groups_use_priority_with_dcp(
         "_ATTN_TP",
         "_PP",
         "_MOE_EP",
+        "_MOE_MC2",
         "_MOE_TP",
         "_MOE_DP",
         "_SHARED_EXPERTS_TP",
@@ -830,12 +849,20 @@ def test_npu_attention_tp_groups_use_priority_with_dcp(
 
         if dcp_enabled:
             assert parallel_state._DCP.pg_options is None
+        mc2_group = parallel_state.get_moe_mc2_group()
+        if mc2:
+            assert mc2_group is not parallel_state._MOE_EP
+            assert mc2_group.ranks == parallel_state._MOE_EP.ranks
+            assert mc2_group.pg_options.hccl_config == {"hccl_buffer_size": 2500}
+        else:
+            assert mc2_group is None
         moe_options = parallel_state._MOE_EP.pg_options
         assert moe_options.hccl_config == {"hccl_buffer_size": 2500}
         assert moe_options.is_high_priority_stream == dcp_enabled
     finally:
         parallel_state.destroy_model_parallel()
         reset_context()
+    assert parallel_state.get_moe_mc2_group() is None
     assert parallel_state.get_torch_distributed_pg_options("tp") is None
 
 
