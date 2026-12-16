@@ -9,7 +9,10 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     DCP_EXTEND_GATHER_PIECE_ROWS,
     dcp_packed_gather_capacity,
 )
-from sglang.srt.hardware_backend.npu.utils import megamoe_local_projection_enabled
+from sglang.srt.hardware_backend.npu.utils import (
+    is_ascend_950,
+    megamoe_local_projection_enabled,
+)
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 
@@ -98,6 +101,14 @@ def runtime_gather_reserve_bytes(
     native_headroom = (1 << 30) if ep_size > 1 else 0
     if native_headroom and get_exec().moe.fuseep_mode == 3:
         from deep_ep import Buffer
+
+        if is_ascend_950():
+            workspace_gib = envs.SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB.get()
+            if workspace_gib < 1:
+                raise ValueError("SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB must be positive")
+            # Native MegaMoE allocates workspace separately from DeepEP's
+            # RDMA buffer. Budget both before allocating the DCP KV pool.
+            native_headroom = workspace_gib << 30
 
         geometries = {
             (layer.hidden_size, layer.num_experts)

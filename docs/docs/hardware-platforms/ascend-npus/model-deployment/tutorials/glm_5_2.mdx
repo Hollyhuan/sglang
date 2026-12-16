@@ -285,6 +285,17 @@ batches use the standard boundary.
 Resident O weights consume HBM at startup. Set the layer count to 0 to gather
 O weights on demand.
 
+### A5 MegaMoE workspace with DCP
+
+A5 mode 3 with DCP reserves 12 GiB per rank for native MegaMoE workspace
+before sizing the KV pool, in addition to the DeepEP communication buffer
+hint. This is a starting budget based on an observed 10.21 GiB native
+allocation at EP8 and dispatch capacity 8192. Set
+`SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB` to a positive integer to match the
+workspace needs of your CANN build and dispatch geometry. Check the resolved
+KV capacity before submitting a 1M-token request. The KV profiler can lower
+the requested token capacity to leave room for runtime allocations.
+
 ## Installation
 
 <Warning>
