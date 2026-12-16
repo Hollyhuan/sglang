@@ -126,6 +126,11 @@ def get_torch_distributed_pg_options(group_name=None):
     if not _is_npu:
         return None
 
+    # Native MC2 owns its communication setup and must not inherit generic
+    # ProcessGroupHCCL buffer-size or stream-priority overrides.
+    if group_name is not None and "mc2" in group_name.lower():
+        return None
+
     # Give attention-TP and MoE priority when the DCP gather runs concurrently.
     # The DCP group keeps its default stream priority and buffer size.
     # Full-width attention TP reuses the main TP process group.
@@ -3261,14 +3266,14 @@ def initialize_model_parallel(
     if (
         _is_npu
         and moe_ep_size > 1
-        and envs.SGLANG_NPU_A5_MEGAMOE_DEDICATED_GROUP.get()
         and get_exec().moe.moe_a2a_backend == "ascend_fuseep"
         and get_exec().moe.fuseep_mode == 3
     ):
         from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
         if is_ascend_950():
-            # MC2 symmetric memory owns a separate communicator with EP rank order.
+            # Native MC2 symmetric memory owns a separate communicator with
+            # exactly the same ordered rank membership as ordinary EP.
             _MOE_MC2 = init_model_parallel_group(
                 group_ranks,
                 get_world_group().local_rank,
