@@ -9,11 +9,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import torch
-
 # Loaded before the torch_npu mock below: importing transformers runs
 # accelerate's find_spec("torch_npu"), which fails on a mock without __spec__.
 import sglang.srt.hf_transformers  # noqa: F401
+import torch
 from sglang.srt.environ import envs
 from sglang.test.ascend.test_ascend_utils import maybe_stub_modules
 from sglang.test.ci.ci_register import register_npu_ci
@@ -48,6 +47,9 @@ try:
         calculate_mla_kv_cache_dim,
     )
     from sglang.srt.mem_cache.kv_cache_dtype import (
+        QUANT_MODE_MXFP4,
+        QUANT_MODE_MXFP8,
+        QUANT_MODE_TOKEN_FP8,
         QUANT_MODE_TOKEN_INT8,
         configure_kv_cache_dtype,
         resolve_indexer_quant_mode,
@@ -154,6 +156,7 @@ def _build_pool(
     layer_num=2,
     index_head_dim=INDEX_HEAD_DIM,
     indexer_layer_ids=None,
+    page_size=None,
     dcp_size=1,
     qk_rope_head_dim=QK_ROPE_HEAD_DIM,
     kv_cache_dim=PACKED_KV_CACHE_DIM,
@@ -171,7 +174,7 @@ def _build_pool(
     ):
         return NPUMLATokenToKVPool(
             16,
-            page_size=16 if dtype == FP8 else 4,
+            page_size=page_size or (16 if dtype == FP8 else 4),
             dtype=dtype,
             kv_lora_rank=KV_LORA_RANK,
             qk_rope_head_dim=qk_rope_head_dim,
@@ -208,6 +211,28 @@ class TestNpuMlaPoolLayout(CustomTestCase):
         pool = _build_pool(FP8)
         self.assertEqual(pool.v_buffer.shape[-1], 0)
         self.assertLayerIdsAlign(pool, [0, 1], [0, 1] * 2)
+
+    def test_bf16_dcp_pool_allocates_v2_indexer_independently(self):
+        for mode, key_dtype, key_width, scale_dtype in (
+            (QUANT_MODE_TOKEN_FP8, FP8, INDEX_HEAD_DIM, torch.float32),
+            (QUANT_MODE_MXFP8, FP8, INDEX_HEAD_DIM, torch.uint8),
+            (QUANT_MODE_MXFP4, torch.uint8, INDEX_HEAD_DIM // 2, torch.uint8),
+        ):
+            with self.subTest(mode=mode):
+                pool = _build_pool(
+                    torch.bfloat16, page_size=16, dcp_size=8, indexer_quant_mode=mode
+                )
+                self.assertFalse(pool.dsa_kv_cache_store_c8)
+                self.assertEqual(pool.k_buffer.dtype, torch.bfloat16)
+                self.assertEqual(pool.v_buffer.dtype, torch.bfloat16)
+                self.assertEqual(pool.indexer_quant_mode, mode)
+                self.assertEqual(pool.index_k_buffer.dtype, key_dtype)
+                self.assertEqual(pool.index_k_buffer.shape[-1], key_width)
+                self.assertEqual(pool.index_k_scale_buffer.dtype, scale_dtype)
+                self.assertEqual(
+                    pool.index_k_buffer.shape[1], 8 + pool.index_page_padding
+                )
+                self.assertLayerIdsAlign(pool, [0, 1] * 2, [0, 1] * 2)
 
     def test_int8_pool_transfers_packed_k_and_int8_index_k(self):
         """INT8 main KV defaults to INT8 index K and FP16 index scales."""

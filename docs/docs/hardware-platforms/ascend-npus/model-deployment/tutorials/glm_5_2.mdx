@@ -285,6 +285,13 @@ batches use the standard boundary.
 Resident O weights consume HBM at startup. Set the layer count to 0 to gather
 O weights on demand.
 
+### MXFP4 indexer with BF16 main KV
+
+On Ascend 950, add `--indexer-kv-cache-dtype fp4_e2m1` to the BF16 launch
+to store DSA indexer keys in MXFP4 with E8M0 scales. BF16 main KV keeps the
+eager DCP KV-gather path eligible. This recipe requires the CANN v2
+quantized lightning indexer and PyTorch packed FP4 support.
+
 ### A5 MegaMoE workspace with DCP
 
 A5 mode 3 with DCP reserves 12 GiB per rank for native MegaMoE workspace

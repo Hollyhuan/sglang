@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
-
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
@@ -848,28 +847,39 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 resolve_npu_kv_capability,
             )
             from sglang.srt.mem_cache.kv_cache_dtype import (
+                QUANT_MODE_MXFP4,
+                QUANT_MODE_MXFP8,
+                QUANT_MODE_TOKEN_FP8,
                 QUANT_MODE_TOKEN_INT8,
                 resolve_indexer_quant_mode,
             )
 
-            # GPU sizing above assumes FP8 indexers; NPU also needs BF16 sizing.
-            if dtype != torch.float8_e4m3fn:
-                indexer_quant_mode = resolve_indexer_quant_mode(
-                    kvc.server_args.indexer_kv_cache_dtype, dtype
+            indexer_quant_mode = resolve_indexer_quant_mode(
+                kvc.server_args.indexer_kv_cache_dtype, dtype
+            )
+            element_size = 1
+            if indexer_quant_mode == QUANT_MODE_TOKEN_INT8 or (
+                dtype == torch.int8 and indexer_quant_mode is None
+            ):
+                key_bytes = index_head_dim
+                scale_bytes = torch._utils._element_size(torch.float16)
+            elif indexer_quant_mode == QUANT_MODE_TOKEN_FP8:
+                key_bytes = index_head_dim
+                scale_bytes = torch._utils._element_size(torch.float32)
+            elif indexer_quant_mode in (QUANT_MODE_MXFP8, QUANT_MODE_MXFP4):
+                key_bytes = index_head_dim // (
+                    2 if indexer_quant_mode == QUANT_MODE_MXFP4 else 1
                 )
-                if dtype == torch.int8 or indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
-                    indexer_size_per_token = ceil_div(
-                        index_head_dim + torch._utils._element_size(torch.float16),
-                        get_dsa_index_kpool(kvc.model_config.hf_config),
-                    )
-                    element_size = 1
-                else:
-                    indexer_size_per_token = ceil_div(
-                        index_head_dim, get_dsa_index_kpool(kvc.model_config.hf_config)
-                    )
-                    element_size = torch._utils._element_size(
-                        resolve_npu_kv_capability(dtype).indexer_kv_dtype
-                    )
+                scale_bytes = index_head_dim // 64 * 2
+            else:
+                key_bytes = index_head_dim
+                scale_bytes = 0
+                element_size = torch._utils._element_size(
+                    resolve_npu_kv_capability(dtype).indexer_kv_dtype
+                )
+            indexer_size_per_token = ceil_div(
+                key_bytes + scale_bytes, get_dsa_index_kpool(kvc.model_config.hf_config)
+            )
         memory_config = get_memory()
         indexer_ratio = 1
         if memory_config.enable_hisparse:
