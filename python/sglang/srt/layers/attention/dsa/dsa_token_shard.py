@@ -30,7 +30,7 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+from sglang.srt.hardware_backend.npu.utils import is_ascend_950, is_npu_arch22
 from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
     DsaTokenShardPlan,
     cumulative,
@@ -61,19 +61,33 @@ def dsa_token_shard_enabled() -> bool:
 def attach_narrow_a2a_weights(attention) -> None:
     """Replicate the two absorbed MLA projections in global head order."""
     attention.w_kc_full = attention.w_vc_full = None
+    a3 = is_npu_arch22()
     if (
-        not is_npu_arch22()
+        not (a3 or is_ascend_950())
         or not dsa_token_shard_enabled()
         or not getattr(attention, "use_dsa", False)
     ):
         return
-    if any(
-        w is None or w.dtype != torch.bfloat16 for w in (attention.w_kc, attention.w_vc)
-    ):
+    eligible = all(
+        w is not None and w.dtype == torch.bfloat16
+        for w in (attention.w_kc, attention.w_vc)
+    )
+    group = get_parallel().attn_tp_group
+    if not a3:
+        layout = (
+            tuple(
+                (tuple(w.shape), w.is_contiguous())
+                for w in (attention.w_kc, attention.w_vc)
+            )
+            if eligible
+            else None
+        )
+        layouts = group.all_gather_object(layout)
+        eligible = layout is not None and all(peer == layout for peer in layouts)
+    if not eligible:
         print_info_once("NPU DSA narrow exchange requires BF16 absorbed weights")
         return
 
-    group = get_parallel().attn_tp_group
     for name in ("w_kc", "w_vc"):
         weight = getattr(attention, name)
         # Keep the loader's transposed K layout for the batched matmul.
@@ -213,7 +227,7 @@ def npu_dsa_extend_query_lens(forward_batch: "ForwardBatch") -> torch.Tensor:
     lengths = forward_batch.extend_seq_lens
     if (
         not envs.SGLANG_NPU_DSA_CACHE_EXTEND_QUERY_LENS.get()
-        or not is_npu_arch22()
+        or not (is_npu_arch22() or is_ascend_950())
         or forward_batch.forward_mode is not ForwardMode.EXTEND
         or is_in_prefill_graph_scope()
     ):

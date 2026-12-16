@@ -262,6 +262,27 @@ repeat the DCP8 run with `TORCH_HCCL_BLOCKING_WAIT=1` to disable DCP side-stream
 prefetch for diagnosis. Clear it before benchmarking. To isolate DCP, compare
 DCP1 and DCP8 with the same shorter context and request.
 
+### Rank-local prefill on Ascend 950
+
+After the eager baseline passes, opt in to rank-local prefill with the following
+environment settings. Use the same BF16 KV launch command with
+`--chunked-prefill-size 32768` and `--max-prefill-tokens 16384`. Keep the
+dispatch capacity at 8192 and check startup KV capacity and peak HBM.
+
+```bash
+export SGLANG_NPU_ENABLE_DSA_TOKEN_SHARD_NARROW_A2A=1
+export SGLANG_NPU_A5_MEGAMOE_STREAM_LOCAL_PROJECTION=1
+export SGLANG_NPU_A5_MEGAMOE_LOCAL_ROWS=1
+export SGLANG_NPU_A5_MEGAMOE_ROUTING_FAST_PATH=1
+export SGLANG_NPU_DSA_CACHE_EXTEND_QUERY_LENS=1
+export SGLANG_NPU_A5_MEGAMOE_RESIDENT_O_LAYERS=16
+```
+
+Rank-local projection requires compatible BF16 V/O weights and matching
+attention TP, DCP, and EP groups. Ineligible batches use the standard boundary.
+Resident O weights consume HBM at startup. Set the layer count to 0 to gather
+O weights on demand.
+
 ## Installation
 
 <Warning>

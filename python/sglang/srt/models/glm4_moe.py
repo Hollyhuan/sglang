@@ -21,9 +21,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
-from torch import nn
-from transformers import PretrainedConfig
-
 from sglang.srt.batch_overlap.single_batch_overlap import SboFlags
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.distributed import (
@@ -97,6 +94,8 @@ from sglang.srt.utils import (
     log_info_on_rank0,
 )
 from sglang.srt.utils.aiter import use_aiter
+from torch import nn
+from transformers import PretrainedConfig
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
@@ -143,7 +142,6 @@ def should_apply_glm_nextn_moe_ptpc(
 
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
-
     from sglang.srt.hardware_backend.npu.utils import (
         process_shared_expert,
         wait_share_stream,
@@ -775,7 +773,6 @@ class Glm4MoeDecoderLayer(nn.Module):
         )
         if scheme is not None:
             from compressed_tensors.quantization import QuantizationStrategy
-
             from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8 import (
                 CompressedTensorsW8A8Fp8,
             )
@@ -1280,16 +1277,29 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
         return hf_config.n_shared_experts or 0
 
     def precompile_kernels_after_loading(self) -> None:
-        if _is_npu and envs.SGLANG_NPU_A3_MEGAMOE_RESIDENT_O_LAYERS.get():
-            from sglang.srt.hardware_backend.npu.modules.deepseek_v2_attention_mla_npu import (
-                prepare_a3_resident_o,
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.utils import (
+                is_ascend_950,
+                megamoe_local_projection_enabled,
             )
 
-            prepare_a3_resident_o(
-                self.model, envs.SGLANG_NPU_A3_MEGAMOE_RESIDENT_O_LAYERS.get()
+            a5 = is_ascend_950()
+            layers = (
+                envs.SGLANG_NPU_A5_MEGAMOE_RESIDENT_O_LAYERS.get()
+                if a5
+                else envs.SGLANG_NPU_A3_MEGAMOE_RESIDENT_O_LAYERS.get()
             )
+            if layers or (a5 and megamoe_local_projection_enabled()):
+                self._prepare_megamoe_projections(layers)
         if precompile_sm107_splitk_tactics():
             logger.info("Precompiled SM107 BF16 split-K GEMM tactics for GLM-5")
+
+    def _prepare_megamoe_projections(self, layers: int) -> None:
+        from sglang.srt.hardware_backend.npu.modules.deepseek_v2_attention_mla_npu import (
+            prepare_megamoe_projections,
+        )
+
+        prepare_megamoe_projections(self.model, layers)
 
 
 class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):

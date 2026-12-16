@@ -18,7 +18,11 @@ from typing import TYPE_CHECKING
 
 import torch
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, npu_format_cast
+from sglang.srt.hardware_backend.npu.utils import (
+    is_ascend_950,
+    is_npu_arch22,
+    npu_format_cast,
+)
 from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPBuffer
 from sglang.srt.layers.moe.utils import DeepEPMode
 from sglang.srt.runtime_context import get_exec, get_parallel
@@ -45,9 +49,10 @@ def _get_fuseep_buffer(layer: FusedMoE):
     )
 
 
-def a3_megamoe_local_plan(batch):
+def megamoe_local_plan(batch):
     """Match the DSA slice to the input layout of an eager mode-3 EP layer."""
-    if not is_npu_arch22():
+    a5 = not is_npu_arch22()
+    if a5 and not (envs.SGLANG_NPU_A5_MEGAMOE_LOCAL_ROWS.get() and is_ascend_950()):
         return None
 
     from sglang.srt.layers.attention.dsa.dsa_token_shard import get_dsa_token_shard_plan
@@ -77,8 +82,15 @@ def a3_megamoe_local_plan(batch):
     ):
         return None
     plan = get_dsa_token_shard_plan(batch)
-    if plan is not None and batch.input_ids.shape[0] == plan.num_tokens_pad:
-        return plan
+    if plan is None or batch.input_ids.shape[0] != plan.num_tokens_pad:
+        return None
+    if a5 and (
+        plan.num_tokens <= (parallel.attn_tp_size - 1) * plan.rows
+        or plan.rows > _mega_moe_capacity("a5")
+    ):
+        # An empty rank cannot skip a native EP call its peers enter.
+        return None
+    return plan
     return None
 
 

@@ -5,7 +5,6 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
-
 from sglang.srt.hardware_backend.npu.moe import fuseep
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUUnquantMoEMethod,
@@ -178,23 +177,81 @@ class TestA3MegaMoE(CustomTestCase):
                 return_value=plan,
             ),
         ):
-            self.assertIs(fuseep.a3_megamoe_local_plan(batch), plan)
+            self.assertIs(fuseep.megamoe_local_plan(batch), plan)
             with patch.object(fuseep, "is_npu_arch22", return_value=False):
-                self.assertIsNone(fuseep.a3_megamoe_local_plan(batch))
+                self.assertIsNone(fuseep.megamoe_local_plan(batch))
             with patch.object(
                 fuseep,
                 "get_exec",
                 return_value=SimpleNamespace(moe=SimpleNamespace(fuseep_mode=2)),
             ):
-                self.assertIsNone(fuseep.a3_megamoe_local_plan(batch))
+                self.assertIsNone(fuseep.megamoe_local_plan(batch))
             batch.forward_mode = ForwardMode.DECODE
-            self.assertIsNone(fuseep.a3_megamoe_local_plan(batch))
+            self.assertIsNone(fuseep.megamoe_local_plan(batch))
             batch.forward_mode = ForwardMode.EXTEND
             batch.input_ids = batch.input_ids[:26]
-            self.assertIsNone(fuseep.a3_megamoe_local_plan(batch))
+            self.assertIsNone(fuseep.megamoe_local_plan(batch))
             batch.input_ids = torch.zeros(32, dtype=torch.int64)
             parallel.moe_ep_group = SimpleNamespace(ranks=attn_group.ranks[::-1])
-            self.assertIsNone(fuseep.a3_megamoe_local_plan(batch))
+            self.assertIsNone(fuseep.megamoe_local_plan(batch))
+
+    def test_a5_local_plan_requires_all_ep_ranks_to_have_valid_rows(self):
+        from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
+            plan_dsa_token_shard,
+        )
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        group = SimpleNamespace(ranks=list(range(8)))
+        parallel = SimpleNamespace(
+            attn_dp_size=1,
+            attn_cp_size=1,
+            moe_tp_size=1,
+            attn_tp_size=8,
+            dcp_enabled=True,
+            dcp_size=8,
+            moe_ep_size=8,
+            attn_tp_group=group,
+            moe_ep_group=group,
+        )
+        with (
+            patch.object(fuseep, "is_npu_arch22", return_value=False),
+            patch.object(fuseep, "is_ascend_950", return_value=True),
+            patch.object(fuseep, "get_parallel", return_value=parallel),
+            patch.object(
+                fuseep,
+                "get_exec",
+                return_value=SimpleNamespace(moe=SimpleNamespace(fuseep_mode=3)),
+            ),
+            patch.dict(
+                "os.environ",
+                {
+                    "SGLANG_NPU_A5_MEGAMOE_LOCAL_ROWS": "1",
+                    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "2",
+                },
+            ),
+            patch(
+                "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
+                return_value=MoeA2ABackend.ASCEND_FUSEEP,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa.dsa_token_shard.get_dsa_token_shard_plan"
+            ) as get_plan,
+        ):
+            for tokens, eligible in ((14, False), (15, True), (17, False)):
+                for rank in range(8):
+                    with self.subTest(tokens=tokens, rank=rank):
+                        plan = plan_dsa_token_shard([tokens], [tokens], 8, rank)
+                        get_plan.return_value = plan
+                        batch = SimpleNamespace(
+                            forward_mode=ForwardMode.EXTEND,
+                            input_ids=torch.zeros(
+                                plan.num_tokens_pad, dtype=torch.int64
+                            ),
+                        )
+                        self.assertIs(
+                            fuseep.megamoe_local_plan(batch), plan if eligible else None
+                        )
 
     def test_resident_projection_uses_only_nonresident_runtime_reserve(self):
         from sglang.srt.hardware_backend.npu.attention.dcp_memory import (
@@ -211,7 +268,7 @@ class TestA3MegaMoE(CustomTestCase):
         )
         model = SimpleNamespace(modules=lambda: [layer])
         streamed = local_projection_reserve_bytes(model, 5, 2)
-        layer._a3_resident_o = torch.empty(12, 7, dtype=torch.bfloat16)
+        layer._megamoe_resident_o = torch.empty(12, 7, dtype=torch.bfloat16)
         resident_o = local_projection_reserve_bytes(model, 5, 2)
         layer.w_vc_full = torch.empty(4, 5, 3, dtype=torch.bfloat16)
         resident_vo = local_projection_reserve_bytes(model, 5, 2)
@@ -285,7 +342,7 @@ class TestA3MegaMoE(CustomTestCase):
 
         non_glm = SimpleNamespace(config=SimpleNamespace(model_type="deepseek_v32"))
         self.assertIsNone(
-            deepseek_v2.DeepseekV2DecoderLayer._a3_local_projection_plan(non_glm, None)
+            deepseek_v2.DeepseekV2DecoderLayer._local_projection_plan(non_glm, None)
         )
         plan = plan_dsa_token_shard([5], [100], 2, 1)
         residual = torch.arange(12, dtype=torch.float32).reshape(6, 2)
@@ -308,7 +365,7 @@ class TestA3MegaMoE(CustomTestCase):
                 ),
                 patch.object(deepseek_v2, "get_forward", return_value=flags),
             ):
-                result = deepseek_v2.DeepseekV2DecoderLayer._apply_a3_local_residual(
+                result = deepseek_v2.DeepseekV2DecoderLayer._apply_local_residual(
                     stage, attention, SimpleNamespace(), plan
                 )
             torch.testing.assert_close(
@@ -354,7 +411,7 @@ class TestA3MegaMoE(CustomTestCase):
                 mla, "get_parallel", return_value=SimpleNamespace(attn_tp_group=group)
             ),
             patch.object(
-                mla, "a3_local_output_weight", return_value=output[4:].T.contiguous()
+                mla, "local_output_weight", return_value=output[4:].T.contiguous()
             ),
             patch.object(
                 mla,
@@ -367,7 +424,7 @@ class TestA3MegaMoE(CustomTestCase):
             streamed = mla._project_local_dsa_rows(attention, local, plan).hidden_states
             self.assertEqual(group.all_gather_into_tensor.call_count, 2)
             group.all_gather_into_tensor.reset_mock()
-            attention._a3_resident_o = output
+            attention._megamoe_resident_o = output
             attention.w_vc_full = value
             resident = mla._project_local_dsa_rows(attention, local, plan).hidden_states
             group.all_gather_into_tensor.assert_not_called()

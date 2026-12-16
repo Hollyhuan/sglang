@@ -22,7 +22,7 @@ from sglang.srt.layers.moe.topk import (
     select_experts,
 )
 from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, get_forward
 from sglang.srt.utils import print_info_once
 
 if TYPE_CHECKING:
@@ -225,6 +225,16 @@ def _finalize_topk_npu(
     # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
     # expert zero can exceed per-expert capacity in fused dispatch backends.
     recorder = get_global_expert_distribution_recorder()
+    if (
+        envs.SGLANG_NPU_A5_MEGAMOE_ROUTING_FAST_PATH.get()
+        and get_forward().npu_a5_compact_moe
+        and num_token_non_padded is None
+    ):
+        if recorder.needs_selection_ids():
+            recorder.on_select_experts(topk_ids=routed_ids)
+        print_info_once("A5 MegaMoE: routing compact attention-TP rows")
+        return StandardTopKOutput(topk_weights, topk_ids, router_logits)
+
     if (
         envs.SGLANG_NPU_A3_MEGAMOE_ROUTING_PADDING_FAST_PATH.get()
         and get_exec().moe.fuseep_mode == 3

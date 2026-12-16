@@ -6,7 +6,6 @@ from inspect import signature
 from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
-
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolving_view,
@@ -117,6 +116,19 @@ def is_ascend_950() -> bool:
     from torch_npu.npu._backends import get_soc_version
 
     return get_soc_version() >= ASCEND_950_SOC_VERSION
+
+
+def megamoe_local_projection_enabled() -> bool:
+    if is_npu_arch22():
+        return (
+            envs.SGLANG_NPU_A3_MEGAMOE_LOCAL_ROWS.get()
+            and envs.SGLANG_NPU_A3_MEGAMOE_STREAM_LOCAL_PROJECTION.get()
+        )
+    return (
+        envs.SGLANG_NPU_A5_MEGAMOE_LOCAL_ROWS.get()
+        and envs.SGLANG_NPU_A5_MEGAMOE_STREAM_LOCAL_PROJECTION.get()
+        and is_ascend_950()
+    )
 
 
 def use_npu_arch35_mxfp8_wo_a(

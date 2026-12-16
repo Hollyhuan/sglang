@@ -29,7 +29,13 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     dcp_extend_gather_buffer,
     dcp_extend_gathers_kv,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+from sglang.srt.hardware_backend.npu.utils import (
+    NPUACLFormat,
+    is_ascend_950,
+    is_npu_arch22,
+    megamoe_local_projection_enabled,
+    npu_format_cast,
+)
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import scattered_to_tp_attn_full
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_redistribute_heads,
@@ -967,11 +973,13 @@ class RankLocalDsaOutput(NamedTuple):
     hidden_states: torch.Tensor
 
 
-def a3_local_output_weight(m):
+def local_output_weight(m, *, prepare_a5=False):
     if not is_npu_arch22():
-        return None
+        if not prepare_a5:
+            if not getattr(m, "_a5_local_projection_ready", False):
+                return None
+            return getattr(m, "_a5_nd_o_proj", m.o_proj.weight)
 
-    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
     weight = getattr(m.o_proj, "weight", None)
@@ -985,26 +993,32 @@ def a3_local_output_weight(m):
         or m.w_vc.dtype != torch.bfloat16
         or weight.shape != (m.o_proj.output_size, m.num_local_heads * m.v_head_dim)
         or m.w_vc.shape != (m.num_local_heads, m.kv_lora_rank, m.v_head_dim)
-        or torch.ops.npu.get_npu_format(weight) != NPUACLFormat.ACL_FORMAT_ND
     ):
         return None
+    weight_format = torch.ops.npu.get_npu_format(weight)
+    if weight_format == NPUACLFormat.ACL_FORMAT_ND:
+        return weight
+    if prepare_a5 and weight_format == NPUACLFormat.ACL_FORMAT_FRACTAL_NZ:
+        nd_weight = npu_format_cast(weight, NPUACLFormat.ACL_FORMAT_ND)
+        if torch.ops.npu.get_npu_format(nd_weight) == NPUACLFormat.ACL_FORMAT_ND:
+            return nd_weight
+    return None
 
-    return weight
 
-
-def _a3_alloc_o(weight, group):
+def _allocate_full_o(weight, group):
     shard = weight.t().contiguous()
     full = weight.new_empty((shard.shape[0] * group.world_size, shard.shape[1]))
     return full, shard
 
 
-def prepare_a3_resident_o(model, layers: int) -> None:
+def prepare_megamoe_projections(model, layers: int) -> None:
     """Replicate the first eligible sparse O projections before pool sizing."""
     if layers < 0:
-        raise ValueError("A3 resident O layer count must be nonnegative")
+        raise ValueError("MegaMoE resident O layer count must be nonnegative")
+    a5 = is_ascend_950()
     parallel = get_parallel()
     if (
-        not layers
+        (not a5 and not layers)
         or parallel.attn_tp_size <= 1
         or parallel.attn_dp_size != 1
         or parallel.attn_cp_size != 1
@@ -1013,8 +1027,7 @@ def prepare_a3_resident_o(model, layers: int) -> None:
         or parallel.moe_tp_size != 1
         or not parallel.dcp_enabled
         or parallel.moe_ep_group.ranks != parallel.attn_tp_group.ranks
-        or not envs.SGLANG_NPU_A3_MEGAMOE_STREAM_LOCAL_PROJECTION.get()
-        or not envs.SGLANG_NPU_A3_MEGAMOE_LOCAL_ROWS.get()
+        or not megamoe_local_projection_enabled()
         or runtime_context.get_exec().moe.fuseep_mode != 3
     ):
         return
@@ -1025,20 +1038,34 @@ def prepare_a3_resident_o(model, layers: int) -> None:
         if not getattr(decoder.mlp, "_shared_expert_tp1", False):
             continue
         attention = decoder.self_attn
-        weight = a3_local_output_weight(attention)
-        if weight is None:
+        weight = local_output_weight(attention, prepare_a5=a5)
+        if a5:
+            attention._a5_local_projection_ready = all(
+                group.all_gather_object(weight is not None)
+            )
+            if not attention._a5_local_projection_ready:
+                print_info_once(
+                    "A5 MegaMoE: using the standard boundary for unsupported V/O projections"
+                )
+                continue
+            if weight is not attention.o_proj.weight:
+                attention._a5_nd_o_proj = weight
+                attention.o_proj._derived_weight_cache_error = (
+                    "Restart with A5 local projection disabled to update O weights"
+                )
+        if weight is None or not layers:
             continue
-        full, shard = _a3_alloc_o(weight, group)
+        full, shard = _allocate_full_o(weight, group)
         group.all_gather_into_tensor(full, shard)
-        attention._a3_resident_o = full
-        attention.o_proj._derived_weight_cache_error = "Online weight updates require restarting with resident A3 O projections disabled"
+        attention._megamoe_resident_o = full
+        attention.o_proj._derived_weight_cache_error = "Online weight updates require restarting with resident MegaMoE O projections disabled"
         layers -= 1
-        if not layers:
+        if not layers and not a5:
             break
 
 
 def _project_local_dsa_rows(m, attn_output, plan):
-    weight = a3_local_output_weight(m)
+    weight = local_output_weight(m)
     if weight is None or attn_output.dtype != torch.bfloat16:
         return None
 
@@ -1055,12 +1082,12 @@ def _project_local_dsa_rows(m, attn_output, plan):
         group.all_gather_into_tensor(v_weight, m.w_vc.contiguous())
     values = batch_matmul_transpose(attn_output, v_weight, impl="torch_npu")
 
-    o_weight = getattr(m, "_a3_resident_o", None)
+    o_weight = getattr(m, "_megamoe_resident_o", None)
     if o_weight is None:
-        o_weight, shard = _a3_alloc_o(weight, group)
+        o_weight, shard = _allocate_full_o(weight, group)
         group.all_gather_into_tensor(o_weight, shard)
     output = values.reshape(plan.rows, -1) @ o_weight
-    print_info_once("A3 MegaMoE: streaming V/O weights for rank-local attention output")
+    print_info_once("NPU MegaMoE: projecting rank-local attention rows")
     return RankLocalDsaOutput(output)
 
 
@@ -1179,7 +1206,7 @@ def forward_dsa_core_npu(
             k_rope=k_pe.contiguous(),
             topk_indices=attn_topk_indices,
         )
-        if gate is None and runtime_context.get_forward().npu_a3_local_projection:
+        if gate is None and runtime_context.get_forward().npu_megamoe_local_projection:
             local_output = _project_local_dsa_rows(m, attn_output, dsa_token_shard_plan)
             if local_output is not None:
                 if dcp_gathers_kv:

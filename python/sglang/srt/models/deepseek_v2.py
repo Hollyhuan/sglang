@@ -1904,6 +1904,7 @@ class DeepseekV2MoE(nn.Module):
                 _is_npu
                 and envs.SGLANG_NPU_A3_MEGAMOE_LOCAL_ROWS.get()
                 and get_forward().moe_input_attn_tp_sliced
+                and not get_forward().npu_a5_compact_moe
                 and not self.is_hash
                 and self.topk.topk_config.scoring_func == "sigmoid"
                 and (
@@ -1912,10 +1913,10 @@ class DeepseekV2MoE(nn.Module):
                 )
             ):
                 from sglang.srt.hardware_backend.npu.moe.fuseep import (
-                    a3_megamoe_local_plan,
+                    megamoe_local_plan,
                 )
 
-                plan = a3_megamoe_local_plan(forward_batch)
+                plan = megamoe_local_plan(forward_batch)
                 if plan is not None and hidden_states.shape[0] == plan.rows:
                     # FuseEP combines back to its input rank, including padded rows.
                     # Suppress padding weights without changing the rank order or IDs.
@@ -3316,10 +3317,12 @@ class DeepseekV2DecoderLayer(nn.Module):
             and layer_id % config.moe_layer_freq == 0
         )
 
-    def _a3_local_projection_plan(self, forward_batch):
+    def _local_projection_plan(self, forward_batch):
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 
-        if not is_npu_arch22():
+        if not is_npu_arch22() and not getattr(
+            getattr(self, "self_attn", None), "_a5_local_projection_ready", False
+        ):
             return None
         if (
             self.config.model_type != "glm_moe_dsa"
@@ -3337,9 +3340,9 @@ class DeepseekV2DecoderLayer(nn.Module):
         ):
             return None
 
-        from sglang.srt.hardware_backend.npu.moe.fuseep import a3_megamoe_local_plan
+        from sglang.srt.hardware_backend.npu.moe.fuseep import megamoe_local_plan
 
-        plan = a3_megamoe_local_plan(forward_batch)
+        plan = megamoe_local_plan(forward_batch)
         if plan is None:
             return None
         entry = self.ffn_boundary.plan.path_for(forward_batch).entry
@@ -3356,7 +3359,7 @@ class DeepseekV2DecoderLayer(nn.Module):
             return None
         return plan
 
-    def _apply_a3_local_residual(self, hidden_states, forward_batch, plan):
+    def _apply_local_residual(self, hidden_states, forward_batch, plan):
         stream = residual_batch.stream_of(forward_batch)
         residual = stream.residual
         if residual.shape[0] == plan.num_tokens_pad:
@@ -3387,15 +3390,15 @@ class DeepseekV2DecoderLayer(nn.Module):
         )
 
         local_plan = None
-        if (
-            _is_npu
-            and envs.SGLANG_NPU_A3_MEGAMOE_LOCAL_ROWS.get()
-            and envs.SGLANG_NPU_A3_MEGAMOE_STREAM_LOCAL_PROJECTION.get()
-            and captured_last_layer_outputs is None
-        ):
-            local_plan = self._a3_local_projection_plan(forward_batch)
+        if _is_npu and captured_last_layer_outputs is None:
+            from sglang.srt.hardware_backend.npu.utils import (
+                megamoe_local_projection_enabled,
+            )
+
+            if megamoe_local_projection_enabled():
+                local_plan = self._local_projection_plan(forward_batch)
         projection_scope = (
-            get_forward().scoped(npu_a3_local_projection=True)
+            get_forward().scoped(npu_megamoe_local_projection=True)
             if local_plan is not None
             else nullcontext()
         )
@@ -3425,10 +3428,14 @@ class DeepseekV2DecoderLayer(nn.Module):
                 forward_batch, next_full_attention_layer_id
             )
 
+        compact_rows = None
         if local_plan is not None and isinstance(hidden_states, RankLocalDsaOutput):
-            hidden_states = self._apply_a3_local_residual(
+            hidden_states = self._apply_local_residual(
                 hidden_states.hidden_states, forward_batch, local_plan
             )
+            if getattr(self.self_attn, "_a5_local_projection_ready", False):
+                compact_rows = local_plan.local_end - local_plan.local_start
+                hidden_states = hidden_states[:compact_rows]
         else:
             hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
             hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
@@ -3437,7 +3444,8 @@ class DeepseekV2DecoderLayer(nn.Module):
             gemm_output_zero_allocator = None
 
         if (
-            isinstance(self.mlp, DeepseekV2MoE)
+            compact_rows is None
+            and isinstance(self.mlp, DeepseekV2MoE)
             and not self.mlp.experts.moe_runner_config.inplace
             and not torch.compiler.is_compiling()
             # A deferred MoE finalize handoff from the previous layer is no buffer.
@@ -3449,11 +3457,20 @@ class DeepseekV2DecoderLayer(nn.Module):
         else:
             _mlp_ctx = nullcontext()
 
-        with self.ffn_boundary.exit(forward_batch) as ffn_exit, _mlp_ctx:
+        routing_scope = (
+            get_forward().scoped(npu_a5_compact_moe=True)
+            if compact_rows is not None
+            else nullcontext()
+        )
+        with self.ffn_boundary.exit(forward_batch) as ffn_exit, _mlp_ctx, routing_scope:
             hidden_states = self.mlp(
                 hidden_states,
                 forward_batch,
                 gemm_output_zero_allocator,
+            )
+        if compact_rows is not None and compact_rows < local_plan.rows:
+            hidden_states = F.pad(
+                hidden_states, (0, 0, 0, local_plan.rows - compact_rows)
             )
         hidden_states = ffn_exit.finish(hidden_states)
 

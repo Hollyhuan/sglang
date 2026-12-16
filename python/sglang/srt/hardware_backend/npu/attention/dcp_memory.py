@@ -7,7 +7,7 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     DCP_EXTEND_GATHER_PIECE_ROWS,
     dcp_packed_gather_capacity,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+from sglang.srt.hardware_backend.npu.utils import megamoe_local_projection_enabled
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 
@@ -21,7 +21,7 @@ def local_projection_reserve_bytes(model, tokens, tp):
         full_width = local_width * tp
         local_rows = (tokens + tp - 1) // tp
         elements = local_rows * full_width
-        if getattr(layer, "_a3_resident_o", None) is None:
+        if getattr(layer, "_megamoe_resident_o", None) is None:
             elements += (full_width + local_width) * layer.o_proj.output_size
         if getattr(layer, "w_vc_full", None) is None:
             elements += full_width * layer.kv_lora_rank
@@ -41,12 +41,7 @@ def runtime_gather_reserve_bytes(
     """Device bytes the DCP extend gather needs beyond the KV pool, so the
     pool sizing leaves them free."""
     projection_bytes = 0
-    if (
-        envs.SGLANG_NPU_A3_MEGAMOE_LOCAL_ROWS.get()
-        and envs.SGLANG_NPU_A3_MEGAMOE_STREAM_LOCAL_PROJECTION.get()
-        and get_exec().moe.fuseep_mode == 3
-        and is_npu_arch22()
-    ):
+    if megamoe_local_projection_enabled() and get_exec().moe.fuseep_mode == 3:
         projection_bytes = local_projection_reserve_bytes(
             model, tokens, get_parallel().attn_tp_size
         )

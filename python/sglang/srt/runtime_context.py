@@ -35,7 +35,6 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 
 import msgspec
-
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
 
 if TYPE_CHECKING:
@@ -751,7 +750,8 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
-        "npu_a3_local_projection": False,
+        "npu_megamoe_local_projection": False,
+        "npu_a5_compact_moe": False,
         # The batch of the current model forward, published by ModelRunner so
         # the EP dispatcher can derive an Ascend allgather row layout lazily.
         "forward_batch": None,
