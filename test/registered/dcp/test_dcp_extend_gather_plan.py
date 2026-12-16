@@ -301,6 +301,7 @@ class TestBuildDcpExtendGatherPlanDecides(CustomTestCase):
         return SimpleNamespace(
             forward_mode=mode,
             attn_cp_metadata=None,
+            attn_dcp_metadata=None,
             extend_prefix_lens_cpu=[16],
             extend_seq_lens_cpu=None if extend_lens is None else list(extend_lens),
         )
@@ -374,6 +375,16 @@ class TestDcpExtendGatherBuffer(CustomTestCase):
         latent = dcp_extend_gather_buffer("latent", self.ref, 8)
         rope = dcp_extend_gather_buffer("rope", self.ref, 8)
         self.assertNotEqual(latent.data_ptr(), rope.data_ptr())
+
+    def test_packed_buffer_reuses_capacity_and_returns_exact_rows(self):
+        first = dcp_extend_gather_buffer("packed_latent_0", self.ref, 32768)
+        within_bucket = dcp_extend_gather_buffer("packed_latent_0", self.ref, 131072)
+        grown = dcp_extend_gather_buffer("packed_latent_0", self.ref, 131073)
+        self.assertEqual(first.data_ptr(), within_bucket.data_ptr())
+        self.assertNotEqual(within_bucket.data_ptr(), grown.data_ptr())
+        self.assertEqual(
+            (len(first), len(within_bucket), len(grown)), (32768, 131072, 131073)
+        )
 
 
 if __name__ == "__main__":

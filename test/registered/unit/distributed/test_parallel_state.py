@@ -753,3 +753,100 @@ def test_variable_collectives_on_gloo(tmp_path):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
+
+
+class _FakeHcclOptions:
+    hccl_config = None
+    is_high_priority_stream = False
+
+
+@pytest.fixture
+def hccl_options_factory(monkeypatch):
+    options = Mock(side_effect=_FakeHcclOptions)
+    fake_hccl = SimpleNamespace(Options=options)
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(
+            _C=SimpleNamespace(
+                _distributed_c10d=SimpleNamespace(ProcessGroupHCCL=fake_hccl)
+            )
+        ),
+    )
+    monkeypatch.setattr(parallel_state, "_is_npu", True)
+    monkeypatch.setattr(parallel_state, "_DCP_PG_PRIORITY", False)
+    monkeypatch.setenv("DEEPEP_HCCL_BUFFSIZE", "2500")
+    monkeypatch.setenv("HCCL_BUFFSIZE", "256")
+    return options
+
+
+@pytest.mark.parametrize("dcp_enabled", [False, True])
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_npu_attention_tp_groups_use_priority_with_dcp(
+    monkeypatch, hccl_options_factory, cp_size, dcp_enabled
+):
+    from sglang.srt.runtime_context import reset_context
+
+    def coordinator(*, group_ranks, group_name, **kwargs):
+        return Mock(
+            world_size=len(group_ranks[0]),
+            rank_in_group=0,
+            pg_options=parallel_state.get_torch_distributed_pg_options(group_name),
+        )
+
+    for name in (
+        "_TP",
+        "_DCP",
+        "_ATTN_CP",
+        "_ATTN_TP",
+        "_PP",
+        "_MOE_EP",
+        "_MOE_TP",
+        "_MOE_DP",
+        "_SHARED_EXPERTS_TP",
+    ):
+        monkeypatch.setattr(parallel_state, name, None)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(parallel_state, "GroupCoordinator", coordinator)
+    monkeypatch.setattr(parallel_state, "get_world_group", lambda: Mock(local_rank=0))
+    publish_build_topology(
+        tp_size=8,
+        pp_size=1,
+        attn_cp_size=cp_size,
+        ep_size=8,
+        dcp_size=2 if dcp_enabled else 1,
+    )
+    try:
+        parallel_state.initialize_model_parallel(backend="hccl")
+        assert (parallel_state._ATTN_TP is parallel_state._TP) == (cp_size == 1)
+        for group in (parallel_state._TP, parallel_state._ATTN_TP):
+            if dcp_enabled:
+                assert group.pg_options.is_high_priority_stream
+                assert group.pg_options.hccl_config is None
+            else:
+                assert group.pg_options is None
+
+        if dcp_enabled:
+            assert parallel_state._DCP.pg_options is None
+        moe_options = parallel_state._MOE_EP.pg_options
+        assert moe_options.hccl_config == {"hccl_buffer_size": 2500}
+        assert moe_options.is_high_priority_stream == dcp_enabled
+    finally:
+        parallel_state.destroy_model_parallel()
+        reset_context()
+    assert parallel_state.get_torch_distributed_pg_options("tp") is None
+
+
+def test_npu_hccl_options_without_priority(hccl_options_factory, monkeypatch, caplog):
+    class LegacyOptions:
+        __slots__ = ("hccl_config",)
+
+    hccl_options_factory.side_effect = LegacyOptions
+    monkeypatch.setattr(parallel_state, "_DCP_PG_PRIORITY", True)
+    tp = parallel_state.get_torch_distributed_pg_options("tp")
+    moe = parallel_state.get_torch_distributed_pg_options("moe_ep")
+    assert not hasattr(tp, "hccl_config")
+    assert moe.hccl_config == {"hccl_buffer_size": 2500}
+    assert "runs at default priority" in caplog.text

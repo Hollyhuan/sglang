@@ -37,9 +37,6 @@ from typing import (
 
 import torch
 import torch.nn.functional as F
-from torch import nn
-from transformers import PretrainedConfig
-
 from sglang.kernels.ops.activation.silu_and_mul_clamp import (
     silu_and_mul_clamp,
     silu_and_mul_contig_post_quant,
@@ -103,6 +100,7 @@ from sglang.srt.layers.layer_boundary import (
     is_dense_ffn_fully_dp,
 )
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant
+from sglang.srt.layers.layer_boundary.layout import TokenAxis
 from sglang.srt.layers.layer_boundary.residual import access as residual_access
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -238,6 +236,7 @@ from sglang.srt.utils import (
     LazyValue,
     is_sail,
     is_sm90_supported,
+    print_info_once,
     use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import (
@@ -246,6 +245,8 @@ from sglang.srt.utils.aiter import (
     use_aiter_gfx95,
 )
 from sglang.srt.utils.custom_op import register_custom_op
+from torch import nn
+from transformers import PretrainedConfig
 
 _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
@@ -272,6 +273,7 @@ if _is_cuda:
     from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 elif _is_npu:
     from sglang.srt.hardware_backend.npu.modules.deepseek_v2_attention_mla_npu import (
+        RankLocalDsaOutput,
         forward_dsa_core_npu,
         forward_dsa_prepare_npu,
         forward_mha_core_npu,
@@ -1898,6 +1900,28 @@ class DeepseekV2MoE(nn.Module):
                 if getattr(self, "is_hash", False)
                 else {}
             )
+            if (
+                _is_npu
+                and envs.SGLANG_NPU_A3_MEGAMOE_LOCAL_ROWS.get()
+                and get_forward().moe_input_attn_tp_sliced
+                and not self.is_hash
+                and self.topk.topk_config.scoring_func == "sigmoid"
+                and (
+                    getattr(self, "shared_experts", None) is None
+                    or self._shared_expert_tp1
+                )
+            ):
+                from sglang.srt.hardware_backend.npu.moe.fuseep import (
+                    a3_megamoe_local_plan,
+                )
+
+                plan = a3_megamoe_local_plan(forward_batch)
+                if plan is not None and hidden_states.shape[0] == plan.rows:
+                    # FuseEP combines back to its input rank, including padded rows.
+                    # Suppress padding weights without changing the rank order or IDs.
+                    valid_rows = max(0, plan.local_end - plan.local_start)
+                    topk_kwargs["num_token_non_padded"] = valid_rows
+                    print_info_once("A3 MegaMoE: routing attention-TP local rows")
             topk_output = self.topk(
                 hidden_states,
                 router_logits,
@@ -2463,6 +2487,7 @@ class DeepseekV2AttentionMLA(
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
+        self.model_type = config.model_type
         self.hidden_size = hidden_size
         self.qk_nope_head_dim = qk_nope_head_dim
         self.qk_rope_head_dim = qk_rope_head_dim
@@ -3291,6 +3316,56 @@ class DeepseekV2DecoderLayer(nn.Module):
             and layer_id % config.moe_layer_freq == 0
         )
 
+    def _a3_local_projection_plan(self, forward_batch):
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+        if not is_npu_arch22():
+            return None
+        if (
+            self.config.model_type != "glm_moe_dsa"
+            or not self.self_attn.use_dsa
+            or self.is_nextn
+            or not isinstance(self.mlp, DeepseekV2MoE)
+            or self.mlp.is_hash
+            or self.mlp.topk.topk_config.scoring_func != "sigmoid"
+            or not self.mlp._shared_expert_tp1
+            or self.mlp.num_fused_shared_experts
+            or get_lora().enable_lora
+            or self.ffn_boundary.plan.variant_for(forward_batch)
+            is not BatchVariant.ORDINARY
+            or self.ffn_boundary.fusions is not None
+        ):
+            return None
+
+        from sglang.srt.hardware_backend.npu.moe.fuseep import a3_megamoe_local_plan
+
+        plan = a3_megamoe_local_plan(forward_batch)
+        if plan is None:
+            return None
+        entry = self.ffn_boundary.plan.path_for(forward_batch).entry
+        if TokenAxis.ATTN_TP not in entry.input_rows.sharded:
+            return None
+        stream = residual_batch.stream_of(forward_batch)
+        if stream.pending is not None:
+            return None
+        residual = stream.residual
+        if not isinstance(residual, torch.Tensor) or residual.shape[0] not in (
+            plan.rows,
+            plan.num_tokens_pad,
+        ):
+            return None
+        return plan
+
+    def _apply_a3_local_residual(self, hidden_states, forward_batch, plan):
+        stream = residual_batch.stream_of(forward_batch)
+        residual = stream.residual
+        if residual.shape[0] == plan.num_tokens_pad:
+            residual = residual[plan.local_start : plan.local_end_with_pad]
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        stream.write(residual)
+        get_forward().set("moe_input_attn_tp_sliced", True)
+        return hidden_states
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -3311,7 +3386,20 @@ class DeepseekV2DecoderLayer(nn.Module):
             quant_format=self._resolve_gfx95_quant_format(),
         )
 
-        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+        local_plan = None
+        if (
+            _is_npu
+            and envs.SGLANG_NPU_A3_MEGAMOE_LOCAL_ROWS.get()
+            and envs.SGLANG_NPU_A3_MEGAMOE_STREAM_LOCAL_PROJECTION.get()
+            and captured_last_layer_outputs is None
+        ):
+            local_plan = self._a3_local_projection_plan(forward_batch)
+        projection_scope = (
+            get_forward().scoped(npu_a3_local_projection=True)
+            if local_plan is not None
+            else nullcontext()
+        )
+        with projection_scope, self.self_attn.maybe_use_decode_attn_tp(forward_batch):
             if getattr(self.self_attn, "defer_cp_decode_attn_tp", False):
                 assert get_cp_decode_attn_tp_ctx().use_decode_attn_tp == (
                     self.attn_boundary.plan.variant_for(forward_batch)
@@ -3337,8 +3425,13 @@ class DeepseekV2DecoderLayer(nn.Module):
                 forward_batch, next_full_attention_layer_id
             )
 
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        if local_plan is not None and isinstance(hidden_states, RankLocalDsaOutput):
+            hidden_states = self._apply_a3_local_residual(
+                hidden_states.hidden_states, forward_batch, local_plan
+            )
+        else:
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, DeepseekV2MLP):
             gemm_output_zero_allocator = None

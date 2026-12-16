@@ -1431,6 +1431,12 @@ class Envs:
     # DCP extend on NPU: above this many new tokens the prefix KV is gathered
     # whatever the bytes say, as the query path's fp32 merge grows with them.
     SGLANG_NPU_DCP_EXTEND_QUERY_GATHER_MAX_TOKENS = EnvInt(4096)
+    SGLANG_NPU_A3_MEGAMOE_LOCAL_ROWS = EnvBool(False)
+    SGLANG_NPU_A3_MEGAMOE_STREAM_LOCAL_PROJECTION = EnvBool(False)
+    SGLANG_NPU_A3_MEGAMOE_ROUTING_PADDING_FAST_PATH = EnvBool(False)
+    SGLANG_NPU_DSA_CACHE_EXTEND_QUERY_LENS = EnvBool(False)
+    SGLANG_NPU_ENABLE_DSA_TOKEN_SHARD_NARROW_A2A = EnvBool(False)
+    SGLANG_NPU_A3_MEGAMOE_RESIDENT_O_LAYERS = EnvInt(0)
     # Enable int4x2 weights loading
     SGLANG_NPU_W4A4_NEW_PACKING = EnvBool(False)
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa

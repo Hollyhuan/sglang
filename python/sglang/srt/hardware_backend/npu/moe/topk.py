@@ -2,14 +2,16 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 from sgl_kernel_npu.operators.moe import moe_gating_top_k
-
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
 )
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
+    _padded_row_mask,
     _zero_topk_weights_padded_region,
     apply_routing_simulation,
     capture_routed_experts_if_allowed,
@@ -20,6 +22,8 @@ from sglang.srt.layers.moe.topk import (
     select_experts,
 )
 from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils import print_info_once
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
@@ -30,7 +34,7 @@ def fused_topk_npu(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
     topk_config: "TopKConfig",
-    num_token_non_padded: Optional[torch.Tensor] = None,
+    num_token_non_padded: Optional[torch.Tensor | int] = None,
     expert_location_dispatch_info: Optional["ExpertLocationDispatchInfo"] = None,
     layer_id: Optional[int] = None,
 ) -> "TopKOutput":
@@ -89,8 +93,11 @@ def fused_topk_npu(
         or topk_config.scoring_func == "sigmoid"
         or num_token_non_padded is not None
     ):
-        topk_weights, topk_ids, _ = moe_gating_top_k(
-            x=router_logits.to(torch.float32),
+        gating_op = moe_gating_top_k
+        if topk_config.scoring_func == "sigmoid":
+            gating_op = getattr(torch.ops.npu, "npu_moe_gating_top_k", gating_op)
+        topk_weights, topk_ids, _ = gating_op(
+            router_logits.to(torch.float32),
             k=k_routed,
             bias=(
                 correction_bias.to(torch.float32)
@@ -113,6 +120,7 @@ def fused_topk_npu(
             eps=float(1e-20),
         )
         topk_weights = topk_weights.to(torch.float32)
+        topk_ids = topk_ids.to(torch.int32)
 
     # torch native is not yet supported num_token_non_padded
     # Fallback to torch native implementation
@@ -216,6 +224,30 @@ def _finalize_topk_npu(
         topk_ids = routed_ids
     # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
     # expert zero can exceed per-expert capacity in fused dispatch backends.
+    recorder = get_global_expert_distribution_recorder()
+    if (
+        envs.SGLANG_NPU_A3_MEGAMOE_ROUTING_PADDING_FAST_PATH.get()
+        and get_exec().moe.fuseep_mode == 3
+        and is_npu_arch22()
+    ):
+        recording = recorder.needs_selection_ids()
+        recorder_ids = routed_ids
+        if isinstance(num_token_non_padded, int):
+            if num_token_non_padded < topk_weights.shape[0]:
+                topk_weights[num_token_non_padded:].zero_()
+                if recording:
+                    recorder_ids = routed_ids.clone()
+                    recorder_ids[num_token_non_padded:].fill_(-1)
+        elif num_token_non_padded is not None:
+            mask = _padded_row_mask(topk_weights, num_token_non_padded)[:, None]
+            topk_weights.masked_fill_(mask, 0)
+            if recording:
+                recorder_ids = routed_ids.masked_fill(mask, -1)
+        if recording:
+            recorder.on_select_experts(topk_ids=recorder_ids)
+        print_info_once("A3 MegaMoE: using the routing padding fast path")
+        return StandardTopKOutput(topk_weights, topk_ids, router_logits)
+
     _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
     recorder_ids = routed_ids
     if num_token_non_padded is not None:
@@ -223,5 +255,5 @@ def _finalize_topk_npu(
         recorder_ids = routed_ids.masked_fill(
             (rows >= num_token_non_padded)[:, None], -1
         )
-    get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
+    recorder.on_select_experts(topk_ids=recorder_ids)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)

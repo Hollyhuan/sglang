@@ -5,7 +5,6 @@ layout and PD layer ids, the indexer sizer, and the INT8 KV write/read and
 indexer paths. NPU extension modules are stubbed; no operator runs.
 """
 
-import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -16,18 +15,13 @@ import torch
 # accelerate's find_spec("torch_npu"), which fails on a mock without __spec__.
 import sglang.srt.hf_transformers  # noqa: F401
 from sglang.srt.environ import envs
+from sglang.test.ascend.test_ascend_utils import maybe_stub_modules
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=6, suite="extra-a-test-npu")
 
-for _name in (
-    "torch_npu",
-    "sgl_kernel_npu",
-    "sgl_kernel_npu.operators",
-    "sgl_kernel_npu.operators.attention",
-):
-    sys.modules.setdefault(_name, MagicMock(name=_name))
+maybe_stub_modules("torch_npu", "sgl_kernel_npu")
 import sglang.srt.utils as _utils
 from sglang.srt.utils import device as _device_utils
 
@@ -177,7 +171,7 @@ def _build_pool(
     ):
         return NPUMLATokenToKVPool(
             16,
-            page_size=4,
+            page_size=16 if dtype == FP8 else 4,
             dtype=dtype,
             kv_lora_rank=KV_LORA_RANK,
             qk_rope_head_dim=qk_rope_head_dim,
@@ -404,7 +398,10 @@ class TestHostPoolMirrorsTheDevicePool(CustomTestCase):
         cases = (
             (INT8, False, None, INT8, torch.float16),
             (INT8, False, QUANT_MODE_TOKEN_INT8, INT8, torch.float16),
-            (FP8, True, None, FP8, torch.float32),
+            # arch35 FP8 defaults to the quant_lightning_indexer MXFP8
+            # recipe: E8M0 scales stored as raw uint8, one byte per
+            # 32-element block ((d/64, 2) per-token tail).
+            (FP8, True, None, FP8, torch.uint8),
         )
         for dtype, arch35, recipe, index_dtype, scale_dtype in cases:
             pool = _build_pool(dtype, arch35=arch35, indexer_quant_mode=recipe)
@@ -422,9 +419,16 @@ class TestHostPoolMirrorsTheDevicePool(CustomTestCase):
                         host.kv_buffer.element_size() * host.kv_buffer.shape[-1],
                         PACKED_KV_CACHE_DIM,
                     )
-                    index_bytes = INDEX_HEAD_DIM * index_dtype.itemsize + (
-                        scale_dtype.itemsize if scale_dtype is not None else 0
-                    )
+                    index_bytes = INDEX_HEAD_DIM * index_dtype.itemsize
+                    if scale_dtype is not None:
+                        # Token-wise scale: one value per token-head. The MX
+                        # recipes instead store one byte per 32-element
+                        # block.
+                        index_bytes += (
+                            INDEX_HEAD_DIM // 32
+                            if scale_dtype == torch.uint8
+                            else scale_dtype.itemsize
+                        )
                     host_index_bytes = host.index_k_buffer.numel() * (
                         host.index_k_buffer.element_size()
                     )
@@ -1191,7 +1195,19 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
             use_fused_sparse_kv=fused_manager is not None,
             sparse_kv_manager=fused_manager,
         )
+
+        def mock_dynamic_mx_quant(x, *, dst_type, axis):
+            return torch.zeros_like(x, dtype=dst_type), torch.zeros(
+                (x.shape[0], 4), dtype=torch.uint8, device=x.device
+            )
+
         with (
+            patch.object(
+                torch.ops.npu,
+                "npu_dynamic_mx_quant",
+                side_effect=mock_dynamic_mx_quant,
+                create=True,
+            ),
             patch.object(
                 dsa_npu_indexer, "get_attn_backend", return_value=attn_backend
             ),
