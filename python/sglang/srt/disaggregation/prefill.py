@@ -212,6 +212,13 @@ def _sender_takes_host_indices(sender) -> bool:
     )
 
 
+def _exclude_row(mask: Optional[List[bool]], index: int, *, size: int) -> List[bool]:
+    if mask is None:
+        mask = [True] * size
+    mask[index] = False
+    return mask
+
+
 def _may_send_last_chunk_early(req: Req) -> bool:
     """The part of early-send eligibility every PP stage and rank sees alike: what
     the request asks for and how its sender takes indices."""
@@ -1462,6 +1469,7 @@ class SchedulerDisaggregationPrefillMixin:
             if extend_logprob_start_len < extend_input_len:
                 logprob_pt += extend_input_len - extend_logprob_start_len
 
+        aux_mask: Optional[List[bool]] = None
         for i, (req, next_token_id) in enumerate(
             zip(batch.reqs, next_token_ids, strict=True)
         ):
@@ -1472,6 +1480,8 @@ class SchedulerDisaggregationPrefillMixin:
                 if req.discard_output_reason is not None:
                     req.request_finish(req.discard_output_reason)
                 if is_aborted(req):
+                    if auxiliary_output is not None:
+                        aux_mask = _exclude_row(aux_mask, i, size=len(batch.reqs))
                     if self._retire_aborted_prefill_result(req):
                         req.time_stats.set_completion_time()
                         aborted_reqs.append(req)
@@ -1480,6 +1490,8 @@ class SchedulerDisaggregationPrefillMixin:
 
                 # Test hook: exercise the release/requeue retry path.
                 if req.pending_bootstrap and should_force_retry(req):
+                    if auxiliary_output is not None:
+                        aux_mask = _exclude_row(aux_mask, i, size=len(batch.reqs))
                     self.optimistic_release_and_requeue(req)
                     advance_logprob_pt(i, req)
                     continue
@@ -1495,6 +1507,8 @@ class SchedulerDisaggregationPrefillMixin:
                         )
                     )
                 if sampling_mask_finish_reason is not None:
+                    if auxiliary_output is not None:
+                        aux_mask = _exclude_row(aux_mask, i, size=len(batch.reqs))
                     req.request_finish(sampling_mask_finish_reason)
                     req.time_stats.trace_ctx.abort(
                         abort_info={"reason": sampling_mask_finish_reason.message}
@@ -1519,6 +1533,8 @@ class SchedulerDisaggregationPrefillMixin:
                         )
                     req.grammar.finished = req.finished()
                     if is_aborted(req):
+                        if auxiliary_output is not None:
+                            aux_mask = _exclude_row(aux_mask, i, size=len(batch.reqs))
                         if self._retire_aborted_prefill_result(req):
                             req.time_stats.set_completion_time()
                             aborted_reqs.append(req)
@@ -1605,6 +1621,8 @@ class SchedulerDisaggregationPrefillMixin:
                 # Abort is terminal. Do not requeue an aborted optimistic
                 # request merely because bootstrap is still pending.
                 if is_aborted(req):
+                    if auxiliary_output is not None:
+                        aux_mask = _exclude_row(aux_mask, i, size=len(batch.reqs))
                     if not still_chunking and self._retire_aborted_prefill_result(req):
                         req.time_stats.set_completion_time()
                         aborted_reqs.append(req)
@@ -1615,6 +1633,8 @@ class SchedulerDisaggregationPrefillMixin:
                 # Only a yield leaves the chunked slot before the final chunk; the
                 # yield is not undone by a bootstrap that completes meanwhile.
                 if not still_chunking:
+                    if auxiliary_output is not None:
+                        aux_mask = _exclude_row(aux_mask, i, size=len(batch.reqs))
                     self.optimistic_release_and_requeue(req)
                     advance_logprob_pt(i, req)
                     req.time_stats.set_last_chunked_prefill_finish_time()
@@ -1645,11 +1665,19 @@ class SchedulerDisaggregationPrefillMixin:
                 req.time_stats.set_last_chunked_prefill_finish_time()
 
         if auxiliary_output is not None:
-            self.batch_result_processor.consume_auxiliary_output(
-                batch,
-                auxiliary_output,
-                auxiliary_output_starts,
-            )
+            if aux_mask is None:
+                self.batch_result_processor.consume_auxiliary_output(
+                    batch,
+                    auxiliary_output,
+                    auxiliary_output_starts,
+                )
+            else:
+                self.batch_result_processor.consume_auxiliary_output(
+                    batch,
+                    auxiliary_output,
+                    auxiliary_output_starts,
+                    still_in_batch_rows=aux_mask,
+                )
             for req in held_final_sends:
                 self.send_kv(req)
 

@@ -10,6 +10,7 @@ from typing import (
     Callable,
     List,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -28,7 +29,10 @@ from sglang.srt.layers.logits_processor import (
     SamplingMaskStatus,
     TokenCustomizedInfo,
 )
-from sglang.srt.managers.auxiliary_output import CommittedTokens
+from sglang.srt.managers.auxiliary_output import (
+    CommittedTokens,
+    consume_host_auxiliary_output,
+)
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -387,8 +391,11 @@ class SchedulerBatchResultProcessor:
         batch: ScheduleBatch,
         output: HostAuxiliaryOutput,
         output_starts: List[int],
+        *,
+        still_in_batch_rows: Optional[Sequence[bool]] = None,
     ) -> None:
-        output.consume(batch, cls._build_auxiliary_commits(batch, output_starts))
+        commits = cls._build_auxiliary_commits(batch, output_starts)
+        consume_host_auxiliary_output(output, batch, commits, still_in_batch_rows)
 
     def _rows_still_in_batch(self, batch: ScheduleBatch) -> List[bool]:
         """Each row of a launched step's frozen batch, checked against the requests
@@ -707,7 +714,9 @@ class SchedulerBatchResultProcessor:
                 # Observers can defer finished responses only after release and before send.
                 commits = self._build_auxiliary_commits(batch, auxiliary_output_starts)
                 run_release_ops(kv_ops)
-                auxiliary_output.consume(batch, commits)
+                consume_host_auxiliary_output(
+                    auxiliary_output, batch, commits, still_in_batch_rows
+                )
             self._flush_prefill(
                 batch,
                 self._reqs_still_in_batch(batch, still_in_batch_rows),
@@ -1269,7 +1278,10 @@ class SchedulerBatchResultProcessor:
 
         if result.auxiliary_host_output is not None:
             self.consume_auxiliary_output(
-                batch, result.auxiliary_host_output, auxiliary_output_starts
+                batch,
+                result.auxiliary_host_output,
+                auxiliary_output_starts,
+                still_in_batch_rows=still_in_batch_rows,
             )
         self.output_streamer.stream_output(
             self._reqs_still_in_batch(batch, still_in_batch_rows), batch.return_logprob
@@ -1503,6 +1515,7 @@ class SchedulerBatchResultProcessor:
                     batch,
                     auxiliary_output,
                     auxiliary_output_starts,
+                    still_in_batch_rows=still_in_batch_rows,
                 )
             stream_then_release(
                 stream=lambda: self.output_streamer.stream_output(
