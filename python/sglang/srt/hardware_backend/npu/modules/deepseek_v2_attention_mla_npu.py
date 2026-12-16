@@ -978,7 +978,7 @@ def local_output_weight(m, *, prepare_a5=False):
         if not prepare_a5:
             if not getattr(m, "_a5_local_projection_ready", False):
                 return None
-            return getattr(m, "_a5_nd_o_proj", m.o_proj.weight)
+            return getattr(m, "_a5_local_o_proj", m.o_proj.weight)
 
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
@@ -986,16 +986,24 @@ def local_output_weight(m, *, prepare_a5=False):
     if (
         weight is None
         or weight.device.type != "npu"
-        or not isinstance(m.o_proj.quant_method, UnquantizedLinearMethod)
         or m.o_proj.bias is not None
-        or weight.dtype != torch.bfloat16
         or m.w_vc is None
         or m.w_vc.dtype != torch.bfloat16
-        or weight.shape != (m.o_proj.output_size, m.num_local_heads * m.v_head_dim)
         or m.w_vc.shape != (m.num_local_heads, m.kv_lora_rank, m.v_head_dim)
     ):
         return None
+    local_width = m.num_local_heads * m.v_head_dim
     weight_format = torch.ops.npu.get_npu_format(weight)
+    if prepare_a5:
+        mxfp8 = _local_mxfp8_output_weight(m.o_proj, local_width, weight_format)
+        if mxfp8 is not None:
+            return mxfp8
+    if (
+        not isinstance(m.o_proj.quant_method, UnquantizedLinearMethod)
+        or weight.dtype != torch.bfloat16
+        or weight.shape != (m.o_proj.output_size, local_width)
+    ):
+        return None
     if weight_format == NPUACLFormat.ACL_FORMAT_ND:
         return weight
     if prepare_a5 and weight_format == NPUACLFormat.ACL_FORMAT_FRACTAL_NZ:
@@ -1003,6 +1011,61 @@ def local_output_weight(m, *, prepare_a5=False):
         if torch.ops.npu.get_npu_format(nd_weight) == NPUACLFormat.ACL_FORMAT_ND:
             return nd_weight
     return None
+
+
+class MXFP8OutputWeight(NamedTuple):
+    weight: torch.Tensor
+    scale: torch.Tensor
+
+
+def _local_mxfp8_output_weight(o_proj, local_width, weight_format):
+    from sglang.srt.layers.quantization.modelslim.schemes.modelslim_mxfp8 import (
+        MXFP8_BLOCK_SIZE,
+        ModelSlimMXFP8Scheme,
+    )
+
+    scale_pair_width = 2 * MXFP8_BLOCK_SIZE
+    if (
+        not isinstance(getattr(o_proj, "scheme", None), ModelSlimMXFP8Scheme)
+        or local_width % scale_pair_width
+        or getattr(o_proj, "mxfp8_tp_padding", None)
+        or weight_format != NPUACLFormat.ACL_FORMAT_ND
+    ):
+        return None
+    weight = o_proj.weight
+    scale = getattr(o_proj, "weight_scale_inv", None)
+    if (
+        weight.dtype != torch.float8_e4m3fn
+        or weight.shape != (local_width, o_proj.output_size)
+        or scale is None
+        or scale.device != weight.device
+        or scale.dtype != torch.uint8
+        or scale.shape != (local_width // scale_pair_width, o_proj.output_size, 2)
+    ):
+        return None
+    return MXFP8OutputWeight(weight, scale)
+
+
+def _gather_mxfp8_output_weight(weights, group):
+    full = []
+    for shard in weights:
+        # HCCL transports the FP8 payload as bytes. Rebuild the native
+        # transpose-view layout, concatenating K and scale pairs in rank order.
+        send = shard.transpose(0, 1).contiguous().view(torch.uint8)
+        gathered = send.new_empty((group.world_size * send.shape[0], *send.shape[1:]))
+        group.all_gather_into_tensor(gathered, send)
+        rank_major = gathered.reshape(group.world_size, *send.shape)
+        merged = rank_major.transpose(0, 1).flatten(1, 2).transpose(0, 1)
+        full.append(merged.view(shard.dtype))
+    return MXFP8OutputWeight(*full)
+
+
+def _gather_output_weight(weight, group):
+    if isinstance(weight, MXFP8OutputWeight):
+        return _gather_mxfp8_output_weight(weight, group)
+    full, shard = _allocate_full_o(weight, group)
+    group.all_gather_into_tensor(full, shard)
+    return full
 
 
 def _allocate_full_o(weight, group):
@@ -1040,8 +1103,21 @@ def prepare_megamoe_projections(model, layers: int) -> None:
         attention = decoder.self_attn
         weight = local_output_weight(attention, prepare_a5=a5)
         if a5:
-            attention._a5_local_projection_ready = all(
-                group.all_gather_object(weight is not None)
+            layout = (
+                (
+                    type(weight).__name__,
+                    tuple(
+                        weight.weight.shape
+                        if isinstance(weight, MXFP8OutputWeight)
+                        else weight.shape
+                    ),
+                )
+                if weight is not None
+                else None
+            )
+            layouts = group.all_gather_object(layout)
+            attention._a5_local_projection_ready = layout is not None and all(
+                peer == layout for peer in layouts
             )
             if not attention._a5_local_projection_ready:
                 print_info_once(
@@ -1049,15 +1125,13 @@ def prepare_megamoe_projections(model, layers: int) -> None:
                 )
                 continue
             if weight is not attention.o_proj.weight:
-                attention._a5_nd_o_proj = weight
+                attention._a5_local_o_proj = weight
                 attention.o_proj._derived_weight_cache_error = (
                     "Restart with A5 local projection disabled to update O weights"
                 )
         if weight is None or not layers:
             continue
-        full, shard = _allocate_full_o(weight, group)
-        group.all_gather_into_tensor(full, shard)
-        attention._megamoe_resident_o = full
+        attention._megamoe_resident_o = _gather_output_weight(weight, group)
         attention.o_proj._derived_weight_cache_error = "Online weight updates require restarting with resident MegaMoE O projections disabled"
         layers -= 1
         if not layers and not a5:
@@ -1084,9 +1158,16 @@ def _project_local_dsa_rows(m, attn_output, plan):
 
     o_weight = getattr(m, "_megamoe_resident_o", None)
     if o_weight is None:
-        o_weight, shard = _allocate_full_o(weight, group)
-        group.all_gather_into_tensor(o_weight, shard)
-    output = values.reshape(plan.rows, -1) @ o_weight
+        o_weight = _gather_output_weight(weight, group)
+    values = values.reshape(plan.rows, -1)
+    if isinstance(o_weight, MXFP8OutputWeight):
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            npu_w8a8_mxfp8_linear,
+        )
+
+        output = npu_w8a8_mxfp8_linear(values, o_weight.weight, [], o_weight.scale)
+    else:
+        output = values @ o_weight
     print_info_once("NPU MegaMoE: projecting rank-local attention rows")
     return RankLocalDsaOutput(output)
 

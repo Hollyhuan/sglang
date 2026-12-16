@@ -2,6 +2,8 @@
 
 import logging
 
+import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     DCP_EXTEND_GATHER_PIECE_ROWS,
@@ -21,11 +23,24 @@ def local_projection_reserve_bytes(model, tokens, tp):
         full_width = local_width * tp
         local_rows = (tokens + tp - 1) // tp
         elements = local_rows * full_width
-        if getattr(layer, "_megamoe_resident_o", None) is None:
-            elements += (full_width + local_width) * layer.o_proj.output_size
         if getattr(layer, "w_vc_full", None) is None:
             elements += full_width * layer.kv_lora_rank
-        reserve = max(reserve, elements * weight.element_size())
+        workspace = elements * weight.element_size()
+        o_proj = layer.o_proj
+        if (
+            getattr(layer, "_a5_local_projection_ready", False)
+            and o_proj.weight.dtype == torch.float8_e4m3fn
+        ):
+            local_weights = o_proj.weight.numel() + o_proj.weight_scale_inv.numel()
+            # The byte all-gather and repacked weights coexist during assembly.
+            if getattr(layer, "_megamoe_resident_o", None) is None:
+                workspace += local_weights * (2 * tp + 1)
+            workspace += local_rows * (full_width + full_width // 32)
+        elif getattr(layer, "_megamoe_resident_o", None) is None:
+            workspace += (
+                (full_width + local_width) * o_proj.output_size * weight.element_size()
+            )
+        reserve = max(reserve, workspace)
     return reserve
 
 

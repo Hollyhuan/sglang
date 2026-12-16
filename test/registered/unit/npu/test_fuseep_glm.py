@@ -431,6 +431,39 @@ class TestA3MegaMoE(CustomTestCase):
         torch.testing.assert_close(streamed, expected[3:6], rtol=0, atol=0)
         torch.testing.assert_close(resident, streamed, rtol=0, atol=0)
 
+    def test_rank_local_mxfp8_projection_gathers_weights_and_scales_in_tp_order(self):
+        maybe_stub_modules("sgl_kernel_npu")
+        from sglang.srt.hardware_backend.npu.modules import (
+            deepseek_v2_attention_mla_npu as mla,
+        )
+
+        weight_bytes = [
+            (torch.arange(128).reshape(2, 64) + rank).to(torch.uint8) for rank in (0, 1)
+        ]
+        scale_bytes = [
+            torch.full((2, 1, 2), 125 + rank, dtype=torch.uint8) for rank in (0, 1)
+        ]
+
+        def gather(output, payload):
+            shards = weight_bytes if payload.ndim == 2 else scale_bytes
+            torch.testing.assert_close(payload, shards[1])
+            output.copy_(torch.cat(shards))
+
+        group = SimpleNamespace(world_size=2, all_gather_into_tensor=gather)
+        weights = mla.MXFP8OutputWeight(
+            weight_bytes[1].view(torch.float8_e4m3fn).transpose(0, 1),
+            scale_bytes[1].transpose(0, 1),
+        )
+        full = mla._gather_output_weight(weights, group)
+        torch.testing.assert_close(
+            full.weight.view(torch.uint8),
+            torch.cat(weight_bytes, dim=1).transpose(0, 1),
+        )
+        torch.testing.assert_close(
+            full.scale, torch.cat(scale_bytes, dim=1).transpose(0, 1)
+        )
+        self.assertEqual(full.weight.stride(0), 1)
+
     def test_capacity_and_dtype_rejected_before_buffer_allocation(self):
         layer = SimpleNamespace(moe_ep_size=2, moe_tp_size=1)
         for rows, dtype, message in (

@@ -278,8 +278,10 @@ export SGLANG_NPU_DSA_CACHE_EXTEND_QUERY_LENS=1
 export SGLANG_NPU_A5_MEGAMOE_RESIDENT_O_LAYERS=16
 ```
 
-Rank-local projection requires compatible BF16 V/O weights and matching
-attention TP, DCP, and EP groups. Ineligible batches use the standard boundary.
+Rank-local projection requires BF16 absorbed V weights, compatible BF16 or
+ModelSlim W8A8 MXFP8 O weights, and matching attention TP, DCP, and EP groups.
+MXFP8 O shards must align to pairs of 32-element scale blocks. Ineligible
+batches use the standard boundary.
 Resident O weights consume HBM at startup. Set the layer count to 0 to gather
 O weights on demand.
 
