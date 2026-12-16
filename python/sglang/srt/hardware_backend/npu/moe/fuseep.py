@@ -53,10 +53,42 @@ def release_mc2_buffer():
     _MC2Buffer.release()
 
 
-def _get_fuseep_buffer(layer: FusedMoE, *, use_mc2: bool = False):
+def _get_a5_mc2_group():
+    """Return the dedicated A5 MC2 group after checking EP isolation/topology."""
     from sglang.srt.distributed.parallel_state import get_moe_mc2_group
 
-    mc2_group = get_moe_mc2_group() if use_mc2 else None
+    parallel = get_parallel()
+    mc2_group = get_moe_mc2_group()
+    ep_group = parallel.moe_ep_group
+    if mc2_group is None:
+        raise RuntimeError(
+            "A5 MegaMoE requires a dedicated MC2 communicator; refusing to fall "
+            "back to the ordinary EP communicator"
+        )
+    if mc2_group is ep_group or mc2_group.device_group is ep_group.device_group:
+        raise RuntimeError(
+            "A5 MegaMoE MC2 and ordinary EP must use separate ProcessGroups"
+        )
+    if mc2_group.ranks != ep_group.ranks:
+        raise RuntimeError(
+            "A5 MegaMoE MC2 rank order must match ordinary EP: "
+            f"MC2={mc2_group.ranks}, EP={ep_group.ranks}"
+        )
+    return mc2_group
+
+
+def _get_fuseep_buffer(layer: FusedMoE, *, use_mc2: bool = False):
+    if getattr(layer, "_mega_moe_platform", "a3") == "a5":
+        # A5 native MegaMoE always uses its dedicated MC2 communicator, even
+        # if a caller accidentally omits use_mc2.
+        mc2_group = _get_a5_mc2_group()
+    elif use_mc2:
+        from sglang.srt.distributed.parallel_state import get_moe_mc2_group
+
+        mc2_group = get_moe_mc2_group()
+    else:
+        mc2_group = None
+
     buffer_cls = _MC2Buffer if mc2_group is not None else DeepEPBuffer
     group = mc2_group if mc2_group is not None else get_parallel().moe_ep_group
     buffer_cls.set_dispatch_mode_as_low_latency()
@@ -144,10 +176,9 @@ def forward_fuseep(
             envs.SGLANG_NPU_TRACE_HCCL.get()
             and getattr(layer, "_mega_moe_platform", "a3") == "a5"
         ):
-            from sglang.srt.distributed.parallel_state import get_moe_mc2_group
             from sglang.srt.hardware_backend.npu.hccl_trace import trace_hccl
 
-            group = get_moe_mc2_group() or get_parallel().moe_ep_group
+            group = _get_a5_mc2_group()
             trace = trace_hccl("mega_moe", group, hidden_states, layer.layer_id)
         with trace:
             buffer = _get_fuseep_buffer(layer, use_mc2=True)
