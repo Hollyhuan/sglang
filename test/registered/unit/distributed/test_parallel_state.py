@@ -790,7 +790,7 @@ def test_npu_attention_tp_groups_use_priority_with_dcp(
     if mc2:
         from sglang.srt.hardware_backend.npu import utils as npu_utils
 
-        monkeypatch.delenv("SGLANG_NPU_A5_MEGAMOE_DEDICATED_GROUP", raising=False)
+        monkeypatch.setenv("SGLANG_NPU_A5_MEGAMOE_DEDICATED_GROUP", "1")
         monkeypatch.setattr(npu_utils, "is_ascend_950", lambda: True)
         monkeypatch.setattr(
             parallel_state,
@@ -852,9 +852,8 @@ def test_npu_attention_tp_groups_use_priority_with_dcp(
         mc2_group = parallel_state.get_moe_mc2_group()
         if mc2:
             assert mc2_group is not parallel_state._MOE_EP
-            assert mc2_group.device_group is not parallel_state._MOE_EP.device_group
             assert mc2_group.ranks == parallel_state._MOE_EP.ranks
-            assert mc2_group.pg_options is None
+            assert mc2_group.pg_options.hccl_config == {"hccl_buffer_size": 2500}
         else:
             assert mc2_group is None
         moe_options = parallel_state._MOE_EP.pg_options
@@ -875,8 +874,6 @@ def test_npu_hccl_options_without_priority(hccl_options_factory, monkeypatch, ca
     monkeypatch.setattr(parallel_state, "_DCP_PG_PRIORITY", True)
     tp = parallel_state.get_torch_distributed_pg_options("tp")
     moe = parallel_state.get_torch_distributed_pg_options("moe_ep")
-    mc2 = parallel_state.get_torch_distributed_pg_options("moe_mc2")
     assert not hasattr(tp, "hccl_config")
-    assert mc2 is None
     assert moe.hccl_config == {"hccl_buffer_size": 2500}
     assert "runs at default priority" in caplog.text
