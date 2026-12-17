@@ -317,14 +317,14 @@ class Model(msgspec.Struct):
                 "requires a non-FP8 main KV cache (e.g. the A2 INT8 DSA "
                 'record); "fp8_e4m3" selects token-wise FP8 E4M3 with FP32 '
                 'scales (quant_mode 1); "mxfp8" selects block-32 MXFP8 with '
-                'E8M0 scales (quant_mode 3); "fp4_e2m1" selects block-32 '
-                "MXFP4 with E8M0 scales (quant_mode 5). The fp8_e4m3/mxfp8/"
+                'E8M0 scales (quant_mode 3); "fp4_e2m1" (or "mxfp4") selects '
+                "block-32 MXFP4 with E8M0 scales (quant_mode 5). The fp8_e4m3/mxfp8/"
                 "fp4_e2m1 recipes require an arch35 NPU; they pair with "
                 "--kv-cache-dtype=fp8_e4m3 and may also be combined with a "
                 "BF16 or FP16 main cache, where only the indexer cache is "
                 "quantized."
             ),
-            choices=["int8", "fp8_e4m3", "mxfp8", "fp4_e2m1"],
+            choices=["int8", "fp8_e4m3", "mxfp8", "fp4_e2m1", "mxfp4"],
             resolvable=True,
         ),
     ] = None

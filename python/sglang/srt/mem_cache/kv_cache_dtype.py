@@ -39,6 +39,7 @@ _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE = {
     "fp8_e4m3": QUANT_MODE_TOKEN_FP8,
     "mxfp8": QUANT_MODE_MXFP8,
     "fp4_e2m1": QUANT_MODE_MXFP4,
+    "mxfp4": QUANT_MODE_MXFP4,
 }
 
 
@@ -247,7 +248,7 @@ def resolve_indexer_quant_mode(
 
     Explicit recipes: "int8" requires a non-FP8 main KV cache (the FP8 main
     cache already stores the indexer quantized). "fp8_e4m3" / "mxfp8" /
-    "fp4_e2m1" (quant_lightning_indexer v2) pair with the FP8 main KV cache
+    "fp4_e2m1" (also accepted as "mxfp4"; quant_lightning_indexer v2) pair with the FP8 main KV cache
     and may also be requested over a BF16 or FP16 main cache, where only the indexer
     cache is quantized (arch35 only; checked at argument-resolution time).
     """
